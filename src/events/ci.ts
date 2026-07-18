@@ -1,10 +1,10 @@
 import * as vscode from 'vscode';
-import { HostToWebview } from '../protocol';
+import { CiStatus } from '../protocol';
 import { getGitApi } from './git';
 
-type Send = (msg: HostToWebview) => void;
+type SetStatus = (status: CiStatus) => void;
 
-export const CI_TOKEN_KEY = 'purrmetheus.githubToken';
+export const CI_TOKEN_KEY = 'purrgrammer.githubToken';
 
 const RED_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure']);
 
@@ -12,24 +12,30 @@ const RED_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure']);
 // degrades silently: no token, no github remote, or api errors -> nothing.
 export class CiWatcher implements vscode.Disposable {
   private timer: ReturnType<typeof setInterval> | undefined;
-  private red = false;
   private disabled = false;
   private generation = 0;
 
   constructor(
     private readonly secrets: vscode.SecretStorage,
-    private readonly send: Send
+    private readonly setStatus: SetStatus
   ) {}
 
   async restart(): Promise<void> {
     this.stop();
     const gen = ++this.generation;
     this.disabled = false;
+    // Clear a previous red result immediately while configuration is resolved.
+    this.setStatus('disabled');
 
     const token = await this.secrets.get(CI_TOKEN_KEY);
-    if (!token || gen !== this.generation) {
+    if (gen !== this.generation) {
       return;
     }
+    if (!token) {
+      this.setStatus('disabled');
+      return;
+    }
+    this.setStatus('unknown');
 
     const repo = await this.findGithubRepo();
     if (!repo || gen !== this.generation) {
@@ -47,7 +53,7 @@ export class CiWatcher implements vscode.Disposable {
 
     const pollSeconds = Math.max(
       30,
-      vscode.workspace.getConfiguration('purrmetheus').get<number>('ci.pollSeconds', 60)
+      vscode.workspace.getConfiguration('purrgrammer').get<number>('ci.pollSeconds', 60)
     );
     const poll = () => void this.poll(token, repo.owner, repo.name, defaultBranch);
     poll();
@@ -88,13 +94,7 @@ export class CiWatcher implements vscode.Disposable {
       return;
     }
     const bad = RED_CONCLUSIONS.has(run.conclusion);
-    if (bad && !this.red) {
-      this.red = true;
-      this.send({ type: 'ciRed' });
-    } else if (!bad && this.red) {
-      this.red = false;
-      this.send({ type: 'ciGreen' });
-    }
+    this.setStatus(bad ? 'red' : 'green');
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -110,6 +110,7 @@ export class CiWatcher implements vscode.Disposable {
       if (res.status === 401 || res.status === 403) {
         // bad token or rate-limited hard: go quiet instead of nagging
         this.disabled = true;
+        this.setStatus('unknown');
         this.stop();
         return undefined;
       }
@@ -127,10 +128,6 @@ export class CiWatcher implements vscode.Disposable {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
-    }
-    if (this.red) {
-      this.red = false;
-      this.send({ type: 'ciGreen' });
     }
   }
 

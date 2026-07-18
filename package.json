@@ -1,9 +1,13 @@
 {
-  "name": "purrmetheus",
-  "displayName": "purrmetheus",
+  "name": "purrgrammer",
+  "displayName": "Purrgrammer",
   "description": "a pixel cat who watches you work. vscode-pets doesn't care about you. she does.",
   "version": "0.1.0",
   "publisher": "meowos",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/meowoshq/purrgrammer.git"
+  },
   "private": true,
   "engines": {
     "vscode": "^1.85.0"
@@ -19,49 +23,49 @@
     "viewsContainers": {
       "panel": [
         {
-          "id": "purrmetheus",
-          "title": "purrmetheus",
+          "id": "purrgrammer",
+          "title": "Purrgrammer",
           "icon": "media/icon.svg"
         }
       ]
     },
     "views": {
-      "purrmetheus": [
+      "purrgrammer": [
         {
           "type": "webview",
-          "id": "purrmetheus.panel",
+          "id": "purrgrammer.panel",
           "name": "the floor"
         }
       ]
     },
     "commands": [
       {
-        "command": "purrmetheus.adopt",
-        "title": "purrmetheus: adopt a cat"
+        "command": "purrgrammer.adopt",
+        "title": "Purrgrammer: adopt a cat"
       },
       {
-        "command": "purrmetheus.showPanel",
-        "title": "purrmetheus: look at the cat"
+        "command": "purrgrammer.showPanel",
+        "title": "Purrgrammer: look at the cat"
       },
       {
-        "command": "purrmetheus.setCiToken",
-        "title": "purrmetheus: set github token (ci watching)"
+        "command": "purrgrammer.setCiToken",
+        "title": "Purrgrammer: set github token (ci watching)"
       },
       {
-        "command": "purrmetheus.clearCiToken",
-        "title": "purrmetheus: forget github token"
+        "command": "purrgrammer.clearCiToken",
+        "title": "Purrgrammer: forget github token"
       }
     ],
     "configuration": {
-      "title": "purrmetheus",
+      "title": "Purrgrammer",
       "properties": {
-        "purrmetheus.idleMinutes": {
+        "purrgrammer.idleMinutes": {
           "type": "number",
           "default": 10,
           "minimum": 1,
           "description": "minutes of no typing before she naps."
         },
-        "purrmetheus.ci.pollSeconds": {
+        "purrgrammer.ci.pollSeconds": {
           "type": "number",
           "default": 60,
           "minimum": 30,
@@ -74,6 +78,7 @@
     "vscode:prepublish": "npm run build",
     "build": "node esbuild.js",
     "watch": "node esbuild.js --watch",
+    "test": "node test-runner.js",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

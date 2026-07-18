@@ -5,9 +5,10 @@
 ```bash
 npm install
 npm run build      # or: npm run watch
+npm test
 ```
 
-open the folder in vs code and press **F5**. an extension development host launches with purrmetheus loaded; open the **purrmetheus** panel at the bottom. `npm run typecheck` runs `tsc --noEmit` over everything (extension + webview share one tsconfig).
+open the folder in vs code and press **F5**. an extension development host launches with Purrgrammer loaded; open the **Purrgrammer** panel at the bottom. `npm run typecheck` runs `tsc --noEmit` over everything (extension + webview share one tsconfig). `npm test` bundles the TypeScript unit tests with the existing esbuild dependency and runs them with Node's built-in test runner.
 
 quick ways to make her do things:
 
@@ -15,15 +16,16 @@ quick ways to make her do things:
 - fix it → trophy delivery
 - save a clean file → slow blink
 - commit → treat (and sometimes zoomies)
-- set `purrmetheus.idleMinutes` to `1` and go make coffee → nap + gutter icon
+- set `purrgrammer.idleMinutes` to `1` and go make coffee → nap + gutter icon
 
 ## architecture
 
 ```
 src/extension.ts      wires everything, owns commands
 src/protocol.ts       typed postMessage protocol (the only shared surface)
+src/state/*           authoritative diagnostics/activity/ci state + projections
 src/events/*.ts       one module per event source (activity, diagnostics, git, saves, ci)
-src/panel.ts          webview view provider (bottom panel, retains context, queues until ready)
+src/panel.ts          projects snapshots to the webview; queues transient events only
 src/statusBar.ts      {name}: {mood}
 src/adopt.ts          quick-pick adoption flow, globalState
 media/webview.ts      webview entry: messaging, personality delay, rAF loop
@@ -31,7 +33,7 @@ media/world.ts        creature state machine, bugs, treats, trophy pile
 media/sprites.ts      rendering: RectCat placeholder + SpriteSheet for real art
 ```
 
-the extension host detects events and sends typed messages; the webview owns all behavior and rendering. nothing else crosses the boundary. esbuild produces two bundles: `dist/extension.js` (node/cjs) and `dist/webview.js` (browser/iife).
+the extension host owns durable diagnostics, idle, and ci truth. every ready webview receives a complete snapshot; only one-time visual events such as treats, clean-save blinks, and fixed-bug trophies use the bounded queue. the webview owns transient animation and rendering state. nothing else crosses the boundary. esbuild produces two bundles: `dist/extension.js` (node/cjs) and `dist/webview.js` (browser/iife).
 
 ## where real sprite sheets plug in
 

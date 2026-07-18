@@ -1,11 +1,19 @@
-import { CatConfig, HostToWebview, Mood, Severity } from '../src/protocol';
-import { CatRenderer, PALETTES, Pose, RectCat } from './sprites';
+import {
+  CatConfig,
+  Severity,
+  TransientHostEvent,
+  WebviewStateSnapshot,
+} from '../src/protocol';
+import { CatRenderer, DrawOpts, PALETTES, Pose, RectCat } from './sprites';
 
 const WALK = 55; // px/s
 const STALK = 38;
 const RUN = 300;
 const FLOOR_PAD = 14;
 const ARRIVE = 6;
+const TROPHY_GRAVITY = 280;
+const MAX_RECENT_FIXES = 256;
+const MAX_RECENTLY_REMOVED_BUGS = 128;
 
 type CatState = 'purr' | 'sleep' | 'zoomies' | 'trophy' | 'hunt' | 'claws';
 
@@ -29,9 +37,22 @@ interface LiveBug {
   scootT: number;
 }
 
-interface DeadBug {
+interface PendingBug {
+  id: string;
+  severity: Severity;
+  readyAt: number;
+}
+
+interface BugLocation {
   severity: Severity;
   x: number;
+}
+
+interface Collectible extends BugLocation {
+  kind: 'bug' | 'trophy';
+  y: number;
+  velocityY: number;
+  landed: boolean;
 }
 
 interface Treat {
@@ -54,8 +75,13 @@ export class World {
 
   // entities
   private readonly bugs = new Map<string, LiveBug>();
-  private corpses: DeadBug[] = []; // dead where fixed, awaiting delivery
-  private readonly pile: DeadBug[] = []; // delivered trophies, persist for session
+  private readonly pendingBugs = new Map<string, PendingBug>();
+  private readonly recentlyRemovedBugs = new Map<string, BugLocation>();
+  private readonly handledFixEvents = new Set<number>();
+  private readonly handledFixOrder: number[] = [];
+  private authoritativeBugIds = new Set<string>();
+  private corpses: Collectible[] = []; // dead bugs + trophies awaiting delivery
+  private readonly pile: Collectible[] = []; // both collections persist for session
   private aggregate: { errors: number; warnings: number } | null = null;
   private treats: Treat[] = [];
 
@@ -82,7 +108,7 @@ export class World {
 
   // trophy
   private trophyPhase: 'fetch' | 'carry' | 'proud' = 'fetch';
-  private carrying: DeadBug | null = null;
+  private carrying: Collectible | null = null;
 
   // zoomies
   private zoomT = 0;
@@ -93,23 +119,85 @@ export class World {
   private pouncing = 0;
 
   private time = 0;
+  private hasSnapshot = false;
 
   constructor(public config: CatConfig) {
     this.renderer = new RectCat(PALETTES[config.coat]);
   }
 
   setConfig(config: CatConfig): void {
+    if (
+      this.config.name === config.name &&
+      this.config.coat === config.coat &&
+      this.config.personality === config.personality
+    ) {
+      return;
+    }
     this.config = config;
     this.renderer = new RectCat(PALETTES[config.coat]);
+  }
+
+  applySnapshot(snapshot: WebviewStateSnapshot): void {
+    const addImmediately = !this.hasSnapshot || this.aggregate !== null;
+    this.hasSnapshot = true;
+    this.setConfig(snapshot.cat);
+    this.idleFlag = snapshot.activity.idle;
+    this.ciRed = snapshot.ci.status === 'red';
+    if (snapshot.diagnostics.mode === 'aggregate') {
+      this.authoritativeBugIds.clear();
+      this.bugs.clear();
+      this.pendingBugs.clear();
+      this.aggregate = {
+        errors: snapshot.diagnostics.errors,
+        warnings: snapshot.diagnostics.warnings,
+      };
+      return;
+    }
+
+    this.authoritativeBugIds = new Set(snapshot.diagnostics.bugs.map((bug) => bug.id));
+    this.aggregate = null;
+    for (const id of this.bugs.keys()) {
+      if (!this.authoritativeBugIds.has(id)) {
+        // Snapshot reconciliation restores truth but never invents a trophy.
+        const bug = this.bugs.get(id);
+        if (bug) {
+          this.rememberRemovedBug(id, { severity: bug.severity, x: bug.x });
+        }
+        this.bugs.delete(id);
+      }
+    }
+    for (const id of this.pendingBugs.keys()) {
+      if (!this.authoritativeBugIds.has(id)) {
+        this.pendingBugs.delete(id);
+      }
+    }
+    for (const bug of snapshot.diagnostics.bugs) {
+      const current = this.bugs.get(bug.id);
+      if (!current) {
+        const pending = this.pendingBugs.get(bug.id);
+        if (pending) {
+          pending.severity = bug.severity;
+        } else if (addImmediately) {
+          this.bugs.set(bug.id, this.makeBug(bug.id, bug.severity));
+        } else {
+          this.pendingBugs.set(bug.id, {
+            id: bug.id,
+            severity: bug.severity,
+            readyAt: Date.now() + 1500 + this.reactionDelayMs(),
+          });
+        }
+      } else if (current.severity !== bug.severity) {
+        current.severity = bug.severity;
+      }
+    }
   }
 
   setSize(w: number, h: number): void {
     this.w = w;
     this.h = h;
     // corpses are fetch targets; one stranded off-panel would trap her forever
-    const clamp = (x: number) => Math.min(Math.max(x, 10), Math.max(10, w - 10));
     for (const corpse of this.corpses) {
-      corpse.x = clamp(corpse.x);
+      corpse.x = this.clampCollectibleX(corpse.x);
     }
   }
 
@@ -127,38 +215,32 @@ export class World {
     }
   }
 
-  handle(msg: HostToWebview): void {
+  handle(msg: TransientHostEvent): void {
     switch (msg.type) {
-      case 'active':
-        this.idleFlag = false;
-        break;
-      case 'idle':
-        this.idleFlag = true;
-        break;
-      case 'bugSpawned':
-        if (!this.bugs.has(msg.id)) {
-          this.bugs.set(msg.id, this.makeBug(msg.id, msg.severity));
-        }
-        break;
       case 'bugFixed': {
-        const bug = this.bugs.get(msg.id);
-        if (bug) {
-          this.bugs.delete(msg.id);
-          this.corpses.push({ severity: bug.severity, x: bug.x });
+        if (!this.rememberFixEvent(msg.eventId)) {
+          break;
         }
+        const removed = this.recentlyRemovedBugs.get(msg.id);
+        const bug = this.bugs.get(msg.id);
+        const source = removed ?? bug;
+        if (bug && !this.authoritativeBugIds.has(msg.id)) {
+          this.bugs.delete(msg.id);
+        }
+        // Every legitimate fix gets both jokes: the original dead bug is ready
+        // for collection immediately, while a bright trophy falls nearby.
+        const sourceX = source?.x ?? 20 + Math.random() * Math.max(40, this.w - 40);
+        const severity = source?.severity ?? msg.severity;
+        this.corpses.push(this.makeDeadBug(severity, sourceX));
+        this.corpses.push(
+          this.makeFallingTrophy(
+            severity,
+            this.clampCollectibleX(sourceX + (sourceX < this.w / 2 ? 18 : -18))
+          )
+        );
+        this.recentlyRemovedBugs.delete(msg.id);
         break;
       }
-      case 'bugsAggregate':
-        this.bugs.clear();
-        this.aggregate = { errors: msg.errors, warnings: msg.warnings };
-        break;
-      case 'bugsSync':
-        this.aggregate = null;
-        this.bugs.clear();
-        for (const b of msg.bugs) {
-          this.bugs.set(b.id, this.makeBug(b.id, b.severity));
-        }
-        break;
       case 'treat':
         this.treats.push({ x: 30 + Math.random() * Math.max(40, this.w - 60), y: -10, landed: false });
         break;
@@ -167,16 +249,59 @@ export class World {
           this.overlay = { kind: 'blink', t: 0 };
         }
         break;
-      case 'ciRed':
-        this.ciRed = true;
-        break;
-      case 'ciGreen':
-        this.ciRed = false;
-        break;
-      case 'init':
-      case 'visibility':
-        break; // handled by the bootstrap layer
     }
+  }
+
+  private rememberRemovedBug(id: string, bug: BugLocation): void {
+    this.recentlyRemovedBugs.delete(id);
+    this.recentlyRemovedBugs.set(id, bug);
+    if (this.recentlyRemovedBugs.size > MAX_RECENTLY_REMOVED_BUGS) {
+      const oldest = this.recentlyRemovedBugs.keys().next().value as string | undefined;
+      if (oldest !== undefined) {
+        this.recentlyRemovedBugs.delete(oldest);
+      }
+    }
+  }
+
+  private makeDeadBug(severity: Severity, x: number): Collectible {
+    return {
+      kind: 'bug',
+      severity,
+      x,
+      y: this.floorY(),
+      velocityY: 0,
+      landed: true,
+    };
+  }
+
+  private makeFallingTrophy(severity: Severity, x: number): Collectible {
+    return {
+      kind: 'trophy',
+      severity,
+      x,
+      y: -10,
+      velocityY: 0,
+      landed: false,
+    };
+  }
+
+  private clampCollectibleX(x: number): number {
+    return Math.min(Math.max(x, 10), Math.max(10, this.w - 10));
+  }
+
+  private rememberFixEvent(eventId: number): boolean {
+    if (this.handledFixEvents.has(eventId)) {
+      return false;
+    }
+    this.handledFixEvents.add(eventId);
+    this.handledFixOrder.push(eventId);
+    if (this.handledFixOrder.length > MAX_RECENT_FIXES) {
+      const oldest = this.handledFixOrder.shift();
+      if (oldest !== undefined) {
+        this.handledFixEvents.delete(oldest);
+      }
+    }
+    return true;
   }
 
   private makeBug(id: string, severity: Severity): LiveBug {
@@ -197,26 +322,6 @@ export class World {
     return this.aggregate ? this.aggregate.errors + this.aggregate.warnings : this.bugs.size;
   }
 
-  mood(): Mood {
-    if (this.ciRed) {
-      return 'Claws Out';
-    }
-    if (this.state === 'zoomies') {
-      return 'Zoomies';
-    }
-    if (this.state === 'sleep' && this.sleepPhase === 'asleep') {
-      return 'Nap Mode';
-    }
-    const n = this.bugCount();
-    if (n > 10) {
-      return 'Hairball';
-    }
-    if (n > 0) {
-      return 'Hissing';
-    }
-    return 'Purring';
-  }
-
   // -------------------------------------------------------------------------
 
   update(dt: number): void {
@@ -227,7 +332,9 @@ export class World {
       this.zoomT = Math.max(0, this.zoomT - dt);
     }
 
+    this.updatePendingBugs();
     this.updateBugs(dt);
+    this.updateFallingTrophies(dt);
     this.updateTreats(dt);
 
     // overlays freeze locomotion briefly (never during claws out)
@@ -283,7 +390,7 @@ export class World {
     if (this.bugCount() > 0) {
       return 'hunt';
     }
-    if (this.corpses.length > 0 || this.carrying) {
+    if (this.corpses.some((trophy) => trophy.landed) || this.carrying) {
       return 'trophy';
     }
     if (this.zoomT > 0) {
@@ -310,7 +417,13 @@ export class World {
   private transition(next: CatState): void {
     if (this.state === 'trophy' && this.carrying) {
       // interrupted mid-delivery: drop it, come back for it later
-      this.corpses.unshift({ ...this.carrying, x: this.x });
+      this.corpses.unshift({
+        ...this.carrying,
+        x: this.x,
+        y: this.h - FLOOR_PAD,
+        velocityY: 0,
+        landed: true,
+      });
       this.carrying = null;
     }
     this.state = next;
@@ -435,8 +548,16 @@ export class World {
   private updateTrophy(dt: number): void {
     // a backlog past 3 corpses is embarrassing. she picks up the pace.
     const rush = this.corpses.length > 3 ? 2 : 1;
+    if (
+      this.trophyPhase === 'proud' &&
+      this.corpses.some((collectible) => collectible.landed)
+    ) {
+      // A trophy can land while she is admiring the corpse she just delivered.
+      this.trophyPhase = 'fetch';
+      this.stateT = 0;
+    }
     if (this.trophyPhase === 'fetch') {
-      if (this.corpses.length === 0) {
+      if (!this.corpses.some((trophy) => trophy.landed)) {
         this.trophyPhase = 'proud';
         this.stateT = 0;
         return;
@@ -445,6 +566,9 @@ export class World {
       let idx = 0;
       let best = Infinity;
       for (let i = 0; i < this.corpses.length; i++) {
+        if (!this.corpses[i].landed) {
+          continue;
+        }
         const d = Math.abs(this.corpses[i].x - this.x);
         if (d < best) {
           best = d;
@@ -462,7 +586,7 @@ export class World {
       if (this.seek(drop, WALK * rush, dt) && this.carrying) {
         this.pile.push({ ...this.carrying, x: drop });
         this.carrying = null;
-        if (this.corpses.length > 0) {
+        if (this.corpses.some((trophy) => trophy.landed)) {
           this.trophyPhase = 'fetch';
         } else {
           this.trophyPhase = 'proud';
@@ -472,13 +596,25 @@ export class World {
       }
       return;
     }
-    // proud: sit by the pile. look at what she has provided.
+    // Step aside before admiring the pile so her body does not hide the tiny
+    // red corpses she just delivered.
+    const proudTarget = this.trophyProudTarget();
+    if (this.seek(proudTarget, WALK, dt)) {
+      this.facing = proudTarget > this.w / 2 ? -1 : 1;
+    }
   }
 
   private pileX(index: number): number {
     const center = this.w / 2;
     const offset = Math.ceil(index / 2) * 9 * (index % 2 === 0 ? 1 : -1);
     return center + offset;
+  }
+
+  private trophyProudTarget(): number {
+    const center = this.w / 2;
+    const offset = Math.min(64, Math.max(36, this.w * 0.18));
+    const target = center + offset;
+    return target <= this.w - 24 ? target : Math.max(24, center - offset);
   }
 
   private updateZoomies(dt: number): void {
@@ -572,6 +708,35 @@ export class World {
 
   // ------------------------------------------------------------ entities
 
+  private updatePendingBugs(): void {
+    const now = Date.now();
+    for (const [id, pending] of this.pendingBugs) {
+      if (pending.readyAt <= now) {
+        this.pendingBugs.delete(id);
+        if (this.authoritativeBugIds.has(id) && !this.bugs.has(id)) {
+          this.bugs.set(id, this.makeBug(id, pending.severity));
+        }
+      }
+    }
+  }
+
+  private updateFallingTrophies(dt: number): void {
+    const floor = this.h - FLOOR_PAD;
+    for (const trophy of this.corpses) {
+      if (trophy.landed) {
+        trophy.y = floor;
+        continue;
+      }
+      trophy.velocityY += TROPHY_GRAVITY * dt;
+      trophy.y += trophy.velocityY * dt;
+      if (trophy.y >= floor) {
+        trophy.y = floor;
+        trophy.velocityY = 0;
+        trophy.landed = true;
+      }
+    }
+  }
+
   private updateBugs(dt: number): void {
     const rightEdge = this.w;
     for (const bug of this.bugs.values()) {
@@ -626,15 +791,18 @@ export class World {
     ctx.fillStyle = 'rgba(128, 128, 128, 0.25)';
     ctx.fillRect(0, floor + 1, this.w, 1);
 
-    this.drawPile(ctx, floor);
+    this.drawAwaitingCollectibles(ctx);
     this.drawBugs(ctx, floor);
     this.drawTreats(ctx);
     this.drawCat(ctx, floor);
+    // Delivered items are permanent foreground trophies. Drawing them last
+    // prevents Poppy or a passing live bug from visually erasing the pile.
+    this.drawDeliveredPile(ctx, floor);
   }
 
   private drawCat(ctx: CanvasRenderingContext2D, floor: number): void {
     let pose: Pose;
-    let opts: { blink?: number; breathe?: number } | undefined;
+    let opts: DrawOpts | undefined;
     let facing = this.facing;
 
     if (this.overlay?.kind === 'blink' && this.state !== 'claws') {
@@ -660,7 +828,16 @@ export class World {
           }
           break;
         case 'trophy':
-          pose = this.trophyPhase === 'carry' ? 'carry' : this.trophyPhase === 'proud' ? 'proud' : 'walk';
+          pose =
+            this.trophyPhase === 'carry'
+              ? 'carry'
+              : this.trophyPhase === 'proud' &&
+                  Math.abs(this.x - this.trophyProudTarget()) <= ARRIVE
+                ? 'proud'
+                : 'walk';
+          if (this.trophyPhase === 'carry' && this.carrying) {
+            opts = { carrying: this.carrying.kind };
+          }
           break;
         case 'zoomies':
           pose = 'run';
@@ -722,25 +899,52 @@ export class World {
     }
   }
 
-  private drawPile(ctx: CanvasRenderingContext2D, floor: number): void {
-    for (const [i, corpse] of this.pile.entries()) {
-      const err = corpse.severity === 'error';
-      const w = err ? 9 : 6;
-      const h = err ? 5 : 3;
-      const stack = Math.floor(i / 6) * (h + 1); // pile grows upward, eventually
-      ctx.fillStyle = err ? '#7e2a33' : '#8a7030';
-      ctx.fillRect(corpse.x - w / 2, floor - h - stack, w, h);
-      // little legs up. it is very dead.
-      ctx.fillStyle = '#3c3c40';
-      ctx.fillRect(corpse.x - 2, floor - h - stack - 2, 1, 2);
-      ctx.fillRect(corpse.x + 1, floor - h - stack - 2, 1, 2);
+  private drawAwaitingCollectibles(ctx: CanvasRenderingContext2D): void {
+    for (const collectible of this.corpses) {
+      this.drawCollectible(ctx, collectible, collectible.y);
     }
-    // corpses awaiting delivery
-    for (const corpse of this.corpses) {
-      const err = corpse.severity === 'error';
-      ctx.fillStyle = err ? '#7e2a33' : '#8a7030';
-      ctx.fillRect(corpse.x - 4, floor - 4, err ? 9 : 6, err ? 5 : 3);
+  }
+
+  private drawDeliveredPile(ctx: CanvasRenderingContext2D, floor: number): void {
+    for (const [i, collectible] of this.pile.entries()) {
+      const stack = Math.floor(i / 6) * 8;
+      this.drawCollectible(ctx, collectible, floor - stack);
     }
+  }
+
+  private drawCollectible(
+    ctx: CanvasRenderingContext2D,
+    collectible: Collectible,
+    floor: number
+  ): void {
+    if (collectible.kind === 'trophy') {
+      this.drawTrophy(ctx, collectible.x, floor);
+    } else {
+      this.drawDeadBug(ctx, collectible, floor);
+    }
+  }
+
+  private drawDeadBug(ctx: CanvasRenderingContext2D, bug: BugLocation, floor: number): void {
+    const error = bug.severity === 'error';
+    const width = error ? 9 : 6;
+    const height = error ? 5 : 3;
+    ctx.fillStyle = error ? '#7e2a33' : '#a6463d';
+    ctx.fillRect(bug.x - width / 2, floor - height, width, height);
+    ctx.fillStyle = '#3c1418';
+    ctx.fillRect(bug.x - 2, floor - height - 2, 1, 2);
+    ctx.fillRect(bug.x + 1, floor - height - 2, 1, 2);
+  }
+
+  private drawTrophy(ctx: CanvasRenderingContext2D, x: number, floor: number): void {
+    // Bright pixel trophy: cup, handles, stem, and base.
+    ctx.fillStyle = '#ffd60a';
+    ctx.fillRect(x - 4, floor - 9, 8, 5);
+    ctx.fillRect(x - 6, floor - 8, 2, 3);
+    ctx.fillRect(x + 4, floor - 8, 2, 3);
+    ctx.fillRect(x - 1, floor - 4, 2, 3);
+    ctx.fillRect(x - 4, floor - 2, 8, 2);
+    ctx.fillStyle = '#fff176';
+    ctx.fillRect(x - 2, floor - 8, 3, 1);
   }
 
   private drawTreats(ctx: CanvasRenderingContext2D): void {

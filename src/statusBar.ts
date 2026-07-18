@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
 import { CatConfig, Mood, Personality } from './protocol';
+import { selectOperationalMood } from './state/selectors';
+import { ExtensionStateStore } from './state/store';
 
 const TOOLTIP: Record<Mood, string> = {
   Purring: 'acceptable conditions. carry on.',
@@ -25,19 +27,26 @@ function phrase(mood: Mood, personality: Personality): string {
 
 export class CatStatusBar implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
-  private mood: Mood = 'Purring';
+  private readonly stateSubscription: vscode.Disposable;
+  private mood: Mood;
 
-  constructor(private readonly getCat: () => CatConfig) {
+  constructor(
+    private readonly getCat: () => CatConfig,
+    store: ExtensionStateStore
+  ) {
+    this.mood = selectOperationalMood(store.getState());
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-    this.item.name = 'purrmetheus';
-    this.item.command = 'purrmetheus.showPanel';
+    this.item.name = 'Purrgrammer';
+    this.item.command = 'purrgrammer.showPanel';
     this.render();
     this.item.show();
-  }
-
-  update(mood: Mood): void {
-    this.mood = mood;
-    this.render();
+    this.stateSubscription = store.subscribe((state) => {
+      const mood = selectOperationalMood(state);
+      if (mood !== this.mood) {
+        this.mood = mood;
+        this.render();
+      }
+    });
   }
 
   refresh(): void {
@@ -51,6 +60,7 @@ export class CatStatusBar implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.stateSubscription.dispose();
     this.item.dispose();
   }
 }

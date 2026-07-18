@@ -3,6 +3,11 @@ node_modules/**
 src/**
 media/**/*.ts
 esbuild.js
+test-runner.js
+test/**
+coverage/**
+*.vsix
+package-lock.json
 tsconfig.json
 DEVELOPMENT.md
 **/*.map

@@ -1,25 +1,43 @@
 import * as vscode from 'vscode';
-import { CatConfig, HostToWebview, Mood, WebviewToHost } from './protocol';
+import { CatConfig, TransientHostEvent, WebviewToHost } from './protocol';
+import { selectWebviewSnapshot } from './state/selectors';
+import { PanelDeliveryCoordinator, PanelStateProjection } from './state/panelSync';
+import { ExtensionStateStore } from './state/store';
 
-const MAX_QUEUE = 200;
-
-// hosts the webview in the bottom panel. queues messages until the webview
-// reports ready so no event is lost while the panel is closed at startup.
-export class PurrPanelProvider implements vscode.WebviewViewProvider {
-  static readonly viewId = 'purrmetheus.panel';
+// The panel is a projection of host state. Only one-time visual events wait in
+// its bounded queue; every ready webview receives authoritative state first.
+export class PurrPanelProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+  static readonly viewId = 'purrgrammer.panel';
 
   private view: vscode.WebviewView | undefined;
-  private ready = false;
-  private queue: HostToWebview[] = [];
-  private readonly moodEmitter = new vscode.EventEmitter<Mood>();
-  readonly onMood = this.moodEmitter.event;
+  private readonly coordinator: PanelDeliveryCoordinator;
+  private readonly stateProjection: PanelStateProjection;
+  private viewDisposables: vscode.Disposable[] = [];
+  private disposed = false;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
-    private readonly getCat: () => CatConfig
-  ) {}
+    getCat: () => CatConfig,
+    store: ExtensionStateStore
+  ) {
+    this.coordinator = new PanelDeliveryCoordinator(
+      selectWebviewSnapshot(store.getState(), getCat()),
+      (message) => {
+        const view = this.view;
+        if (view) {
+          this.post(view, message);
+        }
+      }
+    );
+    this.stateProjection = new PanelStateProjection(store, getCat, this.coordinator);
+  }
 
   resolveWebviewView(view: vscode.WebviewView): void {
+    if (this.disposed) {
+      return;
+    }
+    this.clearViewListeners();
+    this.coordinator.markNotReady();
     this.view = view;
     view.webview.options = {
       enableScripts: true,
@@ -27,43 +45,67 @@ export class PurrPanelProvider implements vscode.WebviewViewProvider {
     };
     view.webview.html = this.html(view.webview);
 
-    view.webview.onDidReceiveMessage((msg: WebviewToHost) => {
-      if (msg.type === 'ready') {
-        this.ready = true;
-        void view.webview.postMessage({ type: 'init', cat: this.getCat() } satisfies HostToWebview);
-        const backlog = this.queue;
-        this.queue = [];
-        for (const m of backlog) {
-          void view.webview.postMessage(m);
-        }
-      } else if (msg.type === 'mood') {
-        this.moodEmitter.fire(msg.mood);
+    const messageSubscription = view.webview.onDidReceiveMessage((msg: WebviewToHost) => {
+      if (msg.type === 'ready' && this.view === view && !this.disposed) {
+        this.coordinator.markReady();
+        this.post(view, { type: 'visibility', visible: view.visible });
       }
     });
 
-    view.onDidChangeVisibility(() => {
-      this.post({ type: 'visibility', visible: view.visible });
+    const visibilitySubscription = view.onDidChangeVisibility(() => {
+      if (this.view === view && !this.disposed) {
+        this.post(view, { type: 'visibility', visible: view.visible });
+      }
     });
 
-    view.onDidDispose(() => {
-      this.view = undefined;
-      this.ready = false;
+    const disposalSubscription = view.onDidDispose(() => {
+      if (this.view === view) {
+        this.clearViewListeners();
+        this.view = undefined;
+        this.coordinator.markNotReady();
+      }
     });
+    this.viewDisposables = [
+      messageSubscription,
+      visibilitySubscription,
+      disposalSubscription,
+    ];
   }
 
-  post(msg: HostToWebview): void {
-    if (this.view && this.ready) {
-      void this.view.webview.postMessage(msg);
-    } else {
-      this.queue.push(msg);
-      if (this.queue.length > MAX_QUEUE) {
-        this.queue.splice(0, this.queue.length - MAX_QUEUE);
-      }
+  postTransient(event: TransientHostEvent): void {
+    if (!this.disposed) {
+      this.coordinator.sendTransient(event);
     }
   }
 
   refreshCat(): void {
-    this.post({ type: 'init', cat: this.getCat() });
+    this.stateProjection.refreshCat();
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.stateProjection.dispose();
+    this.coordinator.markNotReady();
+    this.clearViewListeners();
+    this.view = undefined;
+  }
+
+  private clearViewListeners(): void {
+    const disposables = this.viewDisposables;
+    this.viewDisposables = [];
+    for (const disposable of disposables) {
+      disposable.dispose();
+    }
+  }
+
+  private post(
+    view: vscode.WebviewView,
+    message: Parameters<vscode.Webview['postMessage']>[0]
+  ): void {
+    void view.webview.postMessage(message).then(undefined, () => undefined);
   }
 
   private html(webview: vscode.Webview): string {

@@ -1,10 +1,7 @@
 import * as vscode from 'vscode';
-import { HostToWebview } from '../protocol';
-
-type Send = (msg: HostToWebview) => void;
+import { ExtensionStateStore } from '../state/store';
 
 const IGNORED_SCHEMES = new Set(['output', 'log', 'git', 'vscode-scm']);
-const HEARTBEAT_MS = 3000;
 const CHECK_MS = 15000;
 
 // typing activity + idle detection. when she falls asleep, a tiny sleeping-cat
@@ -12,13 +9,16 @@ const CHECK_MS = 15000;
 export class ActivityWatcher implements vscode.Disposable {
   private lastActivity = Date.now();
   private idle = false;
-  private lastHeartbeat = 0;
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly decoration: vscode.TextEditorDecorationType;
   private decoratedEditor: vscode.TextEditor | undefined;
   private readonly disposables: vscode.Disposable[] = [];
 
-  constructor(private readonly send: Send, extensionUri: vscode.Uri) {
+  constructor(
+    private readonly store: ExtensionStateStore,
+    extensionUri: vscode.Uri
+  ) {
+    this.store.setActivity({ idle: false, lastActivityAt: this.lastActivity });
     this.decoration = vscode.window.createTextEditorDecorationType({
       gutterIconPath: vscode.Uri.joinPath(extensionUri, 'media', 'sleeping-cat.svg'),
       gutterIconSize: 'contain',
@@ -38,7 +38,7 @@ export class ActivityWatcher implements vscode.Disposable {
 
   private idleLimitMs(): number {
     const minutes = vscode.workspace
-      .getConfiguration('purrmetheus')
+      .getConfiguration('purrgrammer')
       .get<number>('idleMinutes', 10);
     return Math.max(1, minutes) * 60_000;
   }
@@ -48,14 +48,8 @@ export class ActivityWatcher implements vscode.Disposable {
     if (this.idle) {
       this.idle = false;
       this.clearNapDecoration();
-      this.send({ type: 'active' });
-      this.lastHeartbeat = this.lastActivity;
-      return;
     }
-    if (this.lastActivity - this.lastHeartbeat >= HEARTBEAT_MS) {
-      this.lastHeartbeat = this.lastActivity;
-      this.send({ type: 'active' });
-    }
+    this.store.setActivity({ idle: false, lastActivityAt: this.lastActivity });
   }
 
   private checkIdle(): void {
@@ -63,7 +57,7 @@ export class ActivityWatcher implements vscode.Disposable {
       return;
     }
     this.idle = true;
-    this.send({ type: 'idle' });
+    this.store.setActivity({ idle: true, lastActivityAt: this.lastActivity });
     this.placeNapDecoration();
   }
 
