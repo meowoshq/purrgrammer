@@ -1,0 +1,85 @@
+{
+  "name": "purrmetheus",
+  "displayName": "purrmetheus",
+  "description": "a pixel cat who watches you work. vscode-pets doesn't care about you. she does.",
+  "version": "0.1.0",
+  "publisher": "meowos",
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "panel": [
+        {
+          "id": "purrmetheus",
+          "title": "purrmetheus",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "purrmetheus": [
+        {
+          "type": "webview",
+          "id": "purrmetheus.panel",
+          "name": "the floor"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "purrmetheus.adopt",
+        "title": "purrmetheus: adopt a cat"
+      },
+      {
+        "command": "purrmetheus.showPanel",
+        "title": "purrmetheus: look at the cat"
+      },
+      {
+        "command": "purrmetheus.setCiToken",
+        "title": "purrmetheus: set github token (ci watching)"
+      },
+      {
+        "command": "purrmetheus.clearCiToken",
+        "title": "purrmetheus: forget github token"
+      }
+    ],
+    "configuration": {
+      "title": "purrmetheus",
+      "properties": {
+        "purrmetheus.idleMinutes": {
+          "type": "number",
+          "default": 10,
+          "minimum": 1,
+          "description": "minutes of no typing before she naps."
+        },
+        "purrmetheus.ci.pollSeconds": {
+          "type": "number",
+          "default": 60,
+          "minimum": 30,
+          "description": "how often to check github actions, in seconds. only used after a token is set."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.23.0",
+    "typescript": "^5.5.0"
+  }
+}

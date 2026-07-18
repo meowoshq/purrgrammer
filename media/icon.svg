@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <!-- sitting cat silhouette; uses currentColor so it themes with vs code -->
+  <g fill="currentColor">
+    <rect x="6" y="12" width="10" height="9"/>
+    <rect x="8" y="5" width="8" height="8"/>
+    <rect x="8" y="3" width="2" height="3"/>
+    <rect x="14" y="3" width="2" height="3"/>
+    <rect x="3" y="17" width="4" height="2"/>
+    <rect x="3" y="13" width="2" height="5"/>
+  </g>
+</svg>
