@@ -19,6 +19,7 @@ export type Pose =
 export interface DrawOpts {
   blink?: number; // 0 open .. 1 closed
   breathe?: number; // 0..1 breathing cycle for sleep
+  carrying?: 'bug' | 'trophy';
 }
 
 export interface CatRenderer {
@@ -162,7 +163,7 @@ export class RectCat implements CatRenderer {
       case 'walk':
       case 'run':
       case 'carry':
-        this.drawWalk(r, t, pose === 'run', pose === 'carry');
+        this.drawWalk(r, t, pose === 'run', pose === 'carry' ? opts.carrying : undefined);
         break;
       case 'blinkFront':
         this.drawFront(r, opts.blink ?? 0);
@@ -220,7 +221,7 @@ export class RectCat implements CatRenderer {
     r: (x: number, y: number, w: number, h: number, c: string) => void,
     t: number,
     running: boolean,
-    carrying: boolean
+    carrying: DrawOpts['carrying']
   ): void {
     const p = this.p;
     const rate = running ? 22 : 10;
@@ -239,8 +240,12 @@ export class RectCat implements CatRenderer {
     r(7, -17, 11, 2, p.collar); // collar
     r(14, -22, 2, 2, p.eye); // eye
     r(17, -20, 1, 1, p.shade); // nose
-    if (carrying) {
-      r(17, -22, 6, 4, '#7e2a33'); // the bug. it is dead. she did not kill it.
+    if (carrying === 'trophy') {
+      r(17, -24, 7, 5, '#ffd60a'); // bright trophy from the fixed bug
+      r(18, -25, 2, 1, '#fff176');
+      r(19, -19, 3, 2, '#e0a800');
+    } else if (carrying === 'bug') {
+      r(17, -22, 6, 4, '#7e2a33'); // the original dead-bug delivery
       r(22, -21, 2, 1, '#3c1418');
     }
   }

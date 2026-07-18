@@ -6,40 +6,44 @@ import { CommitWatcher } from './events/git';
 import { DiagnosticsWatcher } from './events/diagnostics';
 import { SaveWatcher } from './events/saves';
 import { PurrPanelProvider } from './panel';
-import { HostToWebview } from './protocol';
+import { TransientHostEvent } from './protocol';
+import { createInitialState } from './state/model';
+import { SynchronousExtensionStateStore } from './state/store';
 import { CatStatusBar } from './statusBar';
 
 export function activate(context: vscode.ExtensionContext): void {
   const getCat = () => getCatConfig(context);
+  const store = new SynchronousExtensionStateStore(createInitialState());
+  context.subscriptions.push(store);
 
-  const panel = new PurrPanelProvider(context.extensionUri, getCat);
+  const panel = new PurrPanelProvider(context.extensionUri, getCat, store);
   context.subscriptions.push(
+    panel,
     vscode.window.registerWebviewViewProvider(PurrPanelProvider.viewId, panel, {
       webviewOptions: { retainContextWhenHidden: true },
     })
   );
 
-  const status = new CatStatusBar(getCat);
+  const status = new CatStatusBar(getCat, store);
   context.subscriptions.push(status);
-  context.subscriptions.push(panel.onMood((mood) => status.update(mood)));
 
-  const send = (msg: HostToWebview) => panel.post(msg);
+  const sendTransient = (event: TransientHostEvent) => panel.postTransient(event);
 
-  const ci = new CiWatcher(context.secrets, send);
+  const ci = new CiWatcher(context.secrets, (ciStatus) => store.setCiStatus(ciStatus));
   context.subscriptions.push(
-    new ActivityWatcher(send, context.extensionUri),
-    new DiagnosticsWatcher(send),
-    new SaveWatcher(send),
+    new ActivityWatcher(store, context.extensionUri),
+    new DiagnosticsWatcher(store, sendTransient),
+    new SaveWatcher(sendTransient),
     ci
   );
 
-  const commits = new CommitWatcher(send);
+  const commits = new CommitWatcher(sendTransient);
   context.subscriptions.push(commits);
   void commits.start();
   void ci.restart();
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('purrmetheus.adopt', async () => {
+    vscode.commands.registerCommand('purrgrammer.adopt', async () => {
       const cat = await runAdoptFlow(context);
       if (cat) {
         panel.refreshCat();
@@ -47,11 +51,11 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
 
-    vscode.commands.registerCommand('purrmetheus.showPanel', () => {
-      void vscode.commands.executeCommand('purrmetheus.panel.focus');
+    vscode.commands.registerCommand('purrgrammer.showPanel', () => {
+      void vscode.commands.executeCommand('purrgrammer.panel.focus');
     }),
 
-    vscode.commands.registerCommand('purrmetheus.setCiToken', async () => {
+    vscode.commands.registerCommand('purrgrammer.setCiToken', async () => {
       const token = await vscode.window.showInputBox({
         title: 'github token for ci watching',
         prompt:
@@ -71,7 +75,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void ci.restart();
     }),
 
-    vscode.commands.registerCommand('purrmetheus.clearCiToken', async () => {
+    vscode.commands.registerCommand('purrgrammer.clearCiToken', async () => {
       await context.secrets.delete(CI_TOKEN_KEY);
       void ci.restart();
       void vscode.window.showInformationMessage('token forgotten. the pipeline is on its own.');

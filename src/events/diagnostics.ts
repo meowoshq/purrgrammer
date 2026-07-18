@@ -1,141 +1,135 @@
 import * as vscode from 'vscode';
-import { HostToWebview, Severity } from '../protocol';
+import { Severity, TransientHostEvent } from '../protocol';
+import {
+  DiagnosticIndex,
+  DiagnosticInput,
+  reconcileDiagnostics,
+  UriDiagnosticsInput,
+} from '../state/diagnosticsReconciler';
+import { ExtensionStateStore } from '../state/store';
 
-type Send = (msg: HostToWebview) => void;
-
-// above this many live bugs the webview gets aggregate counts, not sprites
-const BUG_CAP = 25;
-
-// a diagnostic must exist continuously this long before it becomes a bug.
-// keystroke-by-keystroke churn never reaches the panel.
+type SendTransient = (event: TransientHostEvent) => void;
 const SPAWN_DELAY_MS = 1500;
 
-function hashDiag(uri: string, d: vscode.Diagnostic, sev: Severity): string {
-  const s = `${uri}|${d.range.start.line}:${d.range.start.character}-${d.range.end.line}:${d.range.end.character}|${d.message}|${sev}`;
-  // djb2
-  let h = 5381;
-  for (let i = 0; i < s.length; i++) {
-    h = ((h << 5) + h + s.charCodeAt(i)) | 0;
-  }
-  return (h >>> 0).toString(36);
-}
-
-// tracks diagnostics as stable ids so the webview can spawn/kill individual
-// bugs. work is O(changed uris): only uris in the change event are re-read.
-// spawning is debounced per id; fixing an already-spawned bug is immediate.
+// Normalizes VS Code diagnostics at the adapter boundary. The host store owns
+// current truth; fixes remain one-time visual events for trophy delivery.
 export class DiagnosticsWatcher implements vscode.Disposable {
-  // ground truth: diagnostics currently present, per uri
-  private readonly byUri = new Map<string, Map<string, Severity>>();
-  // present but not yet announced; cancelled if the diagnostic disappears first
-  private readonly pending = new Map<string, ReturnType<typeof setTimeout>>();
-  // announced to the webview as bugs
-  private readonly live = new Map<string, Severity>();
-  private errors = 0;
-  private warnings = 0;
-  private aggregateMode = false;
+  private byUri: DiagnosticIndex = new Map();
+  private readonly pendingFixEligibility = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  private readonly fixEligible = new Set<string>();
   private readonly disposable: vscode.Disposable;
+  private nextFixEventId = 1;
+  private disposed = false;
 
-  constructor(private readonly send: Send) {
+  constructor(
+    private readonly store: ExtensionStateStore,
+    private readonly sendTransient: SendTransient
+  ) {
+    this.reconcile(
+      vscode.languages.getDiagnostics().map(([uri, diagnostics]) =>
+        this.toInput(uri, diagnostics)
+      ),
+      false
+    );
     this.disposable = vscode.languages.onDidChangeDiagnostics((e) => this.onChange(e));
   }
 
   private onChange(e: vscode.DiagnosticChangeEvent): void {
-    for (const uri of e.uris) {
-      const key = uri.toString();
-      const prev = this.byUri.get(key);
-      const next = new Map<string, Severity>();
-      for (const d of vscode.languages.getDiagnostics(uri)) {
-        if (d.severity > vscode.DiagnosticSeverity.Warning) {
-          continue;
-        }
-        const sev: Severity =
-          d.severity === vscode.DiagnosticSeverity.Error ? 'error' : 'warning';
-        next.set(hashDiag(key, d, sev), sev);
-      }
-
-      for (const [id, sev] of next) {
-        if (!prev?.has(id)) {
-          this.schedule(id, sev);
-        }
-      }
-      if (prev) {
-        for (const id of prev.keys()) {
-          if (!next.has(id)) {
-            this.retire(id);
-          }
-        }
-      }
-
-      if (next.size > 0) {
-        this.byUri.set(key, next);
-      } else {
-        this.byUri.delete(key);
-      }
-    }
-  }
-
-  private schedule(id: string, sev: Severity): void {
-    if (this.pending.has(id) || this.live.has(id)) {
-      return;
-    }
-    this.pending.set(
-      id,
-      setTimeout(() => {
-        this.pending.delete(id);
-        this.live.set(id, sev);
-        this.count(sev, +1);
-        this.emit({ type: 'bugSpawned', id, severity: sev });
-      }, SPAWN_DELAY_MS)
+    this.reconcile(
+      e.uris.map((uri) => this.toInput(uri, vscode.languages.getDiagnostics(uri))),
+      true
     );
   }
 
-  private retire(id: string): void {
-    const timer = this.pending.get(id);
-    if (timer) {
-      // died in incubation: the webview never heard about it
-      clearTimeout(timer);
-      this.pending.delete(id);
-      return;
-    }
-    const sev = this.live.get(id);
-    if (sev === undefined) {
-      return;
-    }
-    this.live.delete(id);
-    this.count(sev, -1);
-    this.emit({ type: 'bugFixed', id });
-  }
-
-  private emit(msg: HostToWebview): void {
-    const total = this.errors + this.warnings;
-    if (total > BUG_CAP) {
-      this.aggregateMode = true;
-      this.send({ type: 'bugsAggregate', errors: this.errors, warnings: this.warnings });
-    } else if (this.aggregateMode) {
-      this.aggregateMode = false;
-      const bugs: { id: string; severity: Severity }[] = [];
-      for (const [id, severity] of this.live) {
-        bugs.push({ id, severity });
+  private reconcile(updates: readonly UriDiagnosticsInput[], emitFixes: boolean): void {
+    const result = reconcileDiagnostics(this.byUri, updates);
+    this.byUri = result.byUri;
+    this.store.setDiagnostics(result.diagnostics);
+    if (!emitFixes) {
+      for (const record of result.added) {
+        this.fixEligible.add(record.id);
       }
-      this.send({ type: 'bugsSync', bugs });
-    } else {
-      this.send(msg);
+      return;
+    }
+
+    for (const record of result.added) {
+      const previous = this.pendingFixEligibility.get(record.id);
+      if (previous) {
+        clearTimeout(previous);
+      }
+      const timer = setTimeout(() => {
+        this.pendingFixEligibility.delete(record.id);
+        if (this.hasDiagnostic(record.id)) {
+          this.fixEligible.add(record.id);
+        }
+      }, SPAWN_DELAY_MS);
+      this.pendingFixEligibility.set(record.id, timer);
+    }
+    for (const record of result.removed) {
+      const pending = this.pendingFixEligibility.get(record.id);
+      if (pending) {
+        clearTimeout(pending);
+        this.pendingFixEligibility.delete(record.id);
+      } else if (this.fixEligible.delete(record.id)) {
+        this.sendTransient({
+          type: 'bugFixed',
+          eventId: this.nextFixEventId++,
+          id: record.id,
+          severity: record.severity,
+        });
+      }
     }
   }
 
-  private count(sev: Severity, delta: number): void {
-    if (sev === 'error') {
-      this.errors += delta;
-    } else {
-      this.warnings += delta;
+  private hasDiagnostic(id: string): boolean {
+    for (const diagnostics of this.byUri.values()) {
+      if (diagnostics.has(id)) {
+        return true;
+      }
     }
+    return false;
+  }
+
+  private toInput(
+    uri: vscode.Uri,
+    diagnostics: readonly vscode.Diagnostic[]
+  ): UriDiagnosticsInput {
+    return {
+      uri: uri.toString(),
+      diagnostics: diagnostics.map((diagnostic): DiagnosticInput => ({
+        startLine: diagnostic.range.start.line,
+        startCharacter: diagnostic.range.start.character,
+        endLine: diagnostic.range.end.line,
+        endCharacter: diagnostic.range.end.character,
+        message: diagnostic.message,
+        severity: toSeverity(diagnostic.severity),
+      })),
+    };
   }
 
   dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     this.disposable.dispose();
-    for (const timer of this.pending.values()) {
+    for (const timer of this.pendingFixEligibility.values()) {
       clearTimeout(timer);
     }
-    this.pending.clear();
+    this.pendingFixEligibility.clear();
+    this.fixEligible.clear();
   }
+}
+
+function toSeverity(severity: vscode.DiagnosticSeverity): Severity | undefined {
+  if (severity === vscode.DiagnosticSeverity.Error) {
+    return 'error';
+  }
+  if (severity === vscode.DiagnosticSeverity.Warning) {
+    return 'warning';
+  }
+  return undefined;
 }

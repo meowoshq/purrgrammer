@@ -3,6 +3,10 @@
 
 export type Severity = 'error' | 'warning';
 
+export type CiStatus = 'disabled' | 'unknown' | 'green' | 'red';
+
+export const INDIVIDUAL_BUG_LIMIT = 25;
+
 export type Coat =
   | 'grey'
   | 'orange'
@@ -15,9 +19,9 @@ export type Coat =
 export type Personality = 'dramatic' | 'aloof' | 'anxious' | 'feral';
 
 export interface CatConfig {
-  name: string;
-  coat: Coat;
-  personality: Personality;
+  readonly name: string;
+  readonly coat: Coat;
+  readonly personality: Personality;
 }
 
 export type Mood =
@@ -28,22 +32,44 @@ export type Mood =
   | 'Zoomies'
   | 'Claws Out';
 
-export type HostToWebview =
-  | { type: 'init'; cat: CatConfig }
-  | { type: 'active' }
-  | { type: 'idle' }
-  | { type: 'bugSpawned'; id: string; severity: Severity }
-  | { type: 'bugFixed'; id: string }
-  // sent instead of individual sprites when there are more than 25 live bugs
-  | { type: 'bugsAggregate'; errors: number; warnings: number }
-  // full resync when dropping back out of aggregate mode
-  | { type: 'bugsSync'; bugs: { id: string; severity: Severity }[] }
-  | { type: 'treat' }
-  | { type: 'cleanSave' }
-  | { type: 'ciRed' }
-  | { type: 'ciGreen' }
-  | { type: 'visibility'; visible: boolean };
+export interface WebviewStateSnapshot {
+  readonly cat: CatConfig;
+  readonly diagnostics:
+    | {
+        readonly mode: 'individual';
+        readonly bugs: readonly {
+          readonly id: string;
+          readonly severity: Severity;
+        }[];
+        readonly errors: number;
+        readonly warnings: number;
+      }
+    | {
+        readonly mode: 'aggregate';
+        readonly errors: number;
+        readonly warnings: number;
+      };
+  readonly activity: {
+    readonly idle: boolean;
+  };
+  readonly ci: {
+    readonly status: CiStatus;
+  };
+}
 
-export type WebviewToHost =
-  | { type: 'ready' }
-  | { type: 'mood'; mood: Mood };
+export type TransientHostEvent =
+  | {
+      readonly type: 'bugFixed';
+      readonly eventId: number;
+      readonly id: string;
+      readonly severity: Severity;
+    }
+  | { readonly type: 'treat' }
+  | { readonly type: 'cleanSave' };
+
+export type HostToWebview =
+  | { readonly type: 'stateSnapshot'; readonly snapshot: WebviewStateSnapshot }
+  | TransientHostEvent
+  | { readonly type: 'visibility'; readonly visible: boolean };
+
+export type WebviewToHost = { readonly type: 'ready' };

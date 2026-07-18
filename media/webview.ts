@@ -1,4 +1,4 @@
-import { HostToWebview, Mood, WebviewToHost } from '../src/protocol';
+import { HostToWebview, WebviewToHost } from '../src/protocol';
 import { World } from './world';
 
 declare function acquireVsCodeApi(): {
@@ -15,7 +15,6 @@ let visible = true;
 let rafHandle = 0;
 let running = false;
 let lastTs = 0;
-let lastMood: Mood | null = null;
 
 function resize(): void {
   const dpr = window.devicePixelRatio || 1;
@@ -44,11 +43,6 @@ function frame(ts: number): void {
   if (world) {
     world.update(dt);
     world.draw(ctx);
-    const mood = world.mood();
-    if (mood !== lastMood) {
-      lastMood = mood;
-      vscode.postMessage({ type: 'mood', mood });
-    }
   }
   rafHandle = requestAnimationFrame(frame);
 }
@@ -70,11 +64,12 @@ function stop(): void {
 window.addEventListener('message', (event: MessageEvent<HostToWebview>) => {
   const msg = event.data;
   switch (msg.type) {
-    case 'init':
+    case 'stateSnapshot':
       if (world) {
-        world.setConfig(msg.cat);
+        world.applySnapshot(msg.snapshot);
       } else {
-        world = new World(msg.cat);
+        world = new World(msg.snapshot.cat);
+        world.applySnapshot(msg.snapshot);
         resize();
       }
       if (visible) {
@@ -89,22 +84,20 @@ window.addEventListener('message', (event: MessageEvent<HostToWebview>) => {
         stop(); // she keeps existing. she just stops performing.
       }
       return;
-    default: {
+    case 'bugFixed':
+    case 'treat':
+    case 'cleanSave': {
       const w = world;
       if (!w) {
         return;
       }
-      // full state syncs apply immediately; reactions arrive on her schedule
-      if (msg.type === 'bugsSync' || msg.type === 'bugsAggregate') {
+      const delay = w.reactionDelayMs();
+      if (delay === 0) {
         w.handle(msg);
       } else {
-        const delay = w.reactionDelayMs();
-        if (delay === 0) {
-          w.handle(msg);
-        } else {
-          setTimeout(() => w.handle(msg), delay);
-        }
+        setTimeout(() => w.handle(msg), delay);
       }
+      return;
     }
   }
 });

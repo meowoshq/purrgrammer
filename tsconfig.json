@@ -13,5 +13,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "media"]
+  "include": ["src", "media", "test"]
 }

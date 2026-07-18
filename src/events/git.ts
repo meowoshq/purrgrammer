@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
-import { HostToWebview } from '../protocol';
+import { TransientHostEvent } from '../protocol';
 
-type Send = (msg: HostToWebview) => void;
+type Send = (msg: TransientHostEvent) => void;
 
 // minimal slice of the built-in vscode.git extension api (getAPI(1))
 export interface GitRemote {
@@ -46,12 +46,13 @@ export async function getGitApi(): Promise<GitApi | undefined> {
 export class CommitWatcher implements vscode.Disposable {
   private readonly seen = new Map<string, Set<string>>();
   private readonly disposables: vscode.Disposable[] = [];
+  private disposed = false;
 
   constructor(private readonly send: Send) {}
 
   async start(): Promise<void> {
     const api = await getGitApi();
-    if (!api) {
+    if (!api || this.disposed) {
       return;
     }
     for (const repo of api.repositories) {
@@ -61,6 +62,9 @@ export class CommitWatcher implements vscode.Disposable {
   }
 
   private track(repo: GitRepository): void {
+    if (this.disposed) {
+      return;
+    }
     const key = repo.rootUri.toString();
     if (this.seen.has(key)) {
       return;
@@ -87,8 +91,13 @@ export class CommitWatcher implements vscode.Disposable {
   }
 
   dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     for (const d of this.disposables) {
       d.dispose();
     }
+    this.disposables.length = 0;
   }
 }

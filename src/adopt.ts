@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { CatConfig, Coat, Personality } from './protocol';
 
-const STORAGE_KEY = 'purrmetheus.cat';
+const STORAGE_KEY = 'purrgrammer.cat';
 
 // no adoption -> poppy. grey british shorthair, purple collar, unimpressed.
 export const POPPY: CatConfig = {

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
-import { HostToWebview } from '../protocol';
+import { TransientHostEvent } from '../protocol';
 
-type Send = (msg: HostToWebview) => void;
+type Send = (msg: TransientHostEvent) => void;
 
 // a save with zero errors and zero warnings on that file earns one slow blink.
 export class SaveWatcher implements vscode.Disposable {
